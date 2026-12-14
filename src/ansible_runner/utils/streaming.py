@@ -40,6 +40,10 @@ def stream_dir(source_directory: str, stream: io.FileIO) -> None:
                             # to open them.
                             # i.e. ssh_key_data that was never cleaned up
                             continue
+                        elif fname == '.stream_privkey':
+                            # never transmit the controller's ephemeral stream-encryption
+                            # private key; defense in depth for write-ordering
+                            continue
                         else:
                             archive.write(
                                 os.path.join(dirpath, fname), arcname=os.path.join(relpath, fname)

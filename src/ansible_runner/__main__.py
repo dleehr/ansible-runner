@@ -599,6 +599,17 @@ def main(sys_args=None):
         help="Send a job to a remote ansible-runner process"
     )
     add_args_to_parser(transmit_subparser, DEFAULT_CLI_ARGS['positional_args'])
+    transmit_subparser.add_argument(
+        "--stream-encryption",
+        dest="stream_encryption",
+        action="store_true",
+        default=False,
+        help=(
+            "stage an ephemeral public key in the private data dir so a capable "
+            "worker encrypts its result stream (the private key stays on this host "
+            "for the process stage; requires the 'cryptography' package)"
+        ),
+    )
 
     worker_subparser = subparser.add_parser(
         'worker',
@@ -903,6 +914,10 @@ def main(sys_args=None):
                     "suppress_env_files": vargs.get("suppress_env_files"),
                     "keepalive_seconds": vargs.get("keepalive_seconds"),
                 }
+                if vargs.get('stream_encryption'):
+                    # transmit-only argument: the Transmitter pops it from the
+                    # serialized kwargs, other stages must never see it
+                    run_options['stream_encryption'] = True
                 try:
                     res = run(**run_options)
                 except Exception:

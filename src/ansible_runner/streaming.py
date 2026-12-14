@@ -16,6 +16,18 @@ import ansible_runner
 from ansible_runner.exceptions import ConfigurationError
 from ansible_runner.loader import ArtifactLoader
 import ansible_runner.plugins
+from ansible_runner.stream_crypto import (
+    DecryptingReader,
+    EncryptingWriter,
+    HELLO_KEY,
+    StreamCryptoError,
+    cipher_from_handshake,
+    load_transmit_private_key,
+    negotiate_worker_stream,
+    stage_transmit_keys,
+    store_transmit_private_key,
+    stream_encryption_enabled,
+)
 from ansible_runner.utils import register_for_cleanup
 from ansible_runner.utils.streaming import stream_dir, unstream_dir
 
@@ -42,6 +54,13 @@ class Transmitter:
         self._output = _output
         self.private_data_dir = os.path.abspath(kwargs.pop('private_data_dir'))
         self.only_transmit_kwargs = kwargs.pop('only_transmit_kwargs', False)
+        self.stream_encryption = kwargs.pop('stream_encryption', None)
+        # Caller-supplied private key (the AWX wiring): stage its public half
+        # and keep the private half in the caller's memory -- nothing is
+        # persisted to the private data dir, and the process stage must
+        # receive the key the same way. Popped here so it can never be
+        # serialized into the transmitted kwargs.
+        self.stream_encryption_private_key = kwargs.pop('stream_encryption_private_key', None)
         if 'keepalive_seconds' in kwargs:
             kwargs.pop('keepalive_seconds')  # don't confuse older runners with this Worker-only arg
 
@@ -51,6 +70,16 @@ class Transmitter:
         self.rc = None
 
     def run(self):
+        encryption_private_key = None
+        persist_private_key = False
+        if self.stream_encryption_private_key is not None:
+            # Caller-owned key: stage its public half, keep the private half
+            # in the caller's memory (nothing is written to disk).
+            encryption_private_key = stage_transmit_keys(self.private_data_dir, self.stream_encryption_private_key)
+        elif stream_encryption_enabled(self.stream_encryption):
+            encryption_private_key = stage_transmit_keys(self.private_data_dir)
+            persist_private_key = True
+
         self._output.write(
             json.dumps({'kwargs': self.kwargs}, cls=UUIDEncoder).encode('utf-8')
         )
@@ -59,6 +88,13 @@ class Transmitter:
 
         if not self.only_transmit_kwargs:
             stream_dir(self.private_data_dir, self._output)
+
+        if persist_private_key:
+            # Deliberately persisted only after the private data dir has been
+            # streamed, so only the public key ever leaves the controller.
+            # This is the standalone-CLI stage handoff; the processor stage
+            # reads it back from here.
+            store_transmit_private_key(self.private_data_dir, encryption_private_key)
 
         self._output.write(json.dumps({'eof': True}).encode('utf-8'))
         self._output.write(b'\n')
@@ -85,6 +121,11 @@ class Worker:
 
         self._input = _input
         self._output = _output
+
+        if 'stream_encryption' in kwargs:
+            kwargs.pop('stream_encryption')  # transmit-only argument, don't confuse older runners
+        if 'stream_encryption_private_key' in kwargs:
+            kwargs.pop('stream_encryption_private_key')  # controller-side only, never serialized
 
         self.kwargs = kwargs
         self.job_kwargs = None
@@ -174,6 +215,23 @@ class Worker:
 
         return kwargs
 
+    def _setup_stream_encryption(self):
+        """Emit the first worker output line: either a stream-encryption
+        handshake (followed by an encrypted result stream) or an explicit
+        'unavailable' marker that older processors silently discard.
+
+        Everything here, including swapping in the encrypting writer, happens
+        under the output lock so a keepalive can never interleave between the
+        handshake line and the first sealed chunk.
+        """
+        with self._output_lock:
+            handshake, cipher = negotiate_worker_stream(self.private_data_dir)
+            self._output.write(json.dumps({HELLO_KEY: handshake}).encode('utf-8'))
+            self._output.write(b'\n')
+            self._output.flush()
+            if cipher is not None:
+                self._output = EncryptingWriter(self._output, cipher)
+
     def run(self):
         self._begin_keepalive()
         try:
@@ -201,6 +259,13 @@ class Worker:
                         return self.status, self.rc
                 elif 'eof' in data:
                     break
+
+            # Stream encryption PoC: if transmit staged a controller public key in the
+            # private data dir, emit the stream-encryption handshake and seal
+            # everything this worker subsequently writes to its result stream.
+            # Must happen before any status/event output; keepalives racing
+            # ahead of it are tolerated by the processor negotiation.
+            self._setup_stream_encryption()
 
             self.kwargs.update(self.job_kwargs)
             self.kwargs['quiet'] = True
@@ -254,6 +319,11 @@ class Processor:
         if _input is None:
             _input = sys.stdin.buffer
         self._input = _input
+
+        # Controller-side ephemeral key handed over from the transmit stage
+        # when both run in one process (the AWX wiring); falls back to the
+        # private data dir file for the standalone CLI.
+        self.stream_encryption_private_key = kwargs.pop('stream_encryption_private_key', None)
 
         self.quiet = kwargs.get('quiet')
 
@@ -341,50 +411,151 @@ class Processor:
         if not os.path.exists(job_events_path):
             os.makedirs(job_events_path, 0o700, exist_ok=True)
 
-        while True:
-            try:
-                line = self._input.readline()
-                if len(line) == 0:
+        # Stream encryption PoC: peek at the head of the worker stream for a
+        # stream-encryption handshake; on success all further reads go through
+        # a decrypting reader that reconstructs the original byte stream, so
+        # the loop below is completely unaware of the encryption.
+        pending_line, fatal = self._negotiate_stream_decryption()
+        if not fatal:
+            while True:
+                try:
+                    if pending_line is not None:
+                        line, pending_line = pending_line, None
+                    else:
+                        line = self._input.readline()
+                    if len(line) == 0:
+                        self.status_callback({
+                            'status': 'error',
+                            'job_explanation': (
+                                'Unexpected empty line encountered during worker stream. '
+                                'Worker did not produce events or streaming was aborted, check execution node health.'
+                            )
+                        })
+                        break
+                except (OSError) as exc:
                     self.status_callback({
                         'status': 'error',
                         'job_explanation': (
-                            'Unexpected empty line encountered during worker stream. '
-                            'Worker did not produce events or streaming was aborted, check execution node health.'
+                            f'Failed to read from worker stream. Error: {exc}'
                         )
                     })
                     break
-            except (OSError) as exc:
+                except StreamCryptoError as exc:
+                    self.status_callback({
+                        'status': 'error',
+                        'job_explanation': (
+                            f'Encrypted worker stream failed: {exc}'
+                        )
+                    })
+                    break
+                try:
+                    data = json.loads(line)
+                except (json.decoder.JSONDecodeError) as exc:
+                    self.status_callback({
+                        'status': 'error',
+                        'job_explanation': (
+                            f'Failed to JSON parse a line from worker stream. Error: {exc} Line with invalid JSON data: {line[:1000]}'
+                        )
+                    })
+                    break
+
+                try:
+                    if 'status' in data:
+                        self.status_callback(data)
+                    elif 'zipfile' in data:
+                        self.artifacts_callback(data)
+                    elif 'eof' in data:
+                        break
+                    elif data.get('event') == 'keepalive':
+                        # just ignore keepalives
+                        continue
+                    else:
+                        self.event_callback(data)
+                except StreamCryptoError as exc:
+                    # e.g. a tampered chunk inside the sealed artifacts run
+                    self.status_callback({
+                        'status': 'error',
+                        'job_explanation': (
+                            f'Encrypted worker stream failed: {exc}'
+                        )
+                    })
+                    break
+
+        if self.finished_callback is not None:
+            self.finished_callback(self)
+
+        return self.status, self.rc
+
+    def _negotiate_stream_decryption(self):
+        """Look for a stream-encryption handshake at the head of the worker
+        stream. Returns a ``(pending_line, fatal)`` tuple:
+
+        - handshake seen and key derived: ``self._input`` is replaced with a
+          decrypting reader; ``(None, False)``
+        - handshake reported unavailable, or no handshake at all (plaintext
+          stream from an older worker): ``(pending_line, False)`` -- the peeked
+          line, when the stream was plaintext, still needs normal dispatch
+        - handshake seen but we cannot decrypt: an error status is reported and
+          ``(None, True)`` is returned so the caller stops immediately
+
+        Keepalive lines that raced ahead of the handshake are tolerated and
+        skipped; malformed lines are handed back for the main loop to report
+        with its usual diagnostics.
+        """
+        while True:
+            try:
+                line = self._input.readline()
+            except OSError as exc:
                 self.status_callback({
                     'status': 'error',
                     'job_explanation': (
                         f'Failed to read from worker stream. Error: {exc}'
                     )
                 })
-                break
+                return None, True
+            if len(line) == 0:
+                # let the main loop produce the standard worker-death error
+                return b'', False
             try:
                 data = json.loads(line)
-            except (json.decoder.JSONDecodeError) as exc:
+            except (json.decoder.JSONDecodeError):
+                # let the main loop produce the standard parse error
+                return line, False
+            if not isinstance(data, dict):
+                return line, False
+            if data.get('event') == 'keepalive':
+                continue
+            if HELLO_KEY not in data:
+                # plaintext stream from an older worker
+                return line, False
+            handshake = data[HELLO_KEY]
+            if not isinstance(handshake, dict):
+                self.status_callback({
+                    'status': 'error',
+                    'job_explanation': 'Malformed stream encryption handshake from worker.'
+                })
+                return None, True
+            if handshake.get('status') == 'unavailable':
+                # worker could not or was not asked to encrypt; stream is plaintext
+                return None, False
+            private_key = self.stream_encryption_private_key
+            if private_key is None:
+                private_key = load_transmit_private_key(self.private_data_dir)
+            if private_key is None:
                 self.status_callback({
                     'status': 'error',
                     'job_explanation': (
-                        f'Failed to JSON parse a line from worker stream. Error: {exc} Line with invalid JSON data: {line[:1000]}'
+                        'Worker encrypted its result stream, but no controller '
+                        'private key is available to the process stage.'
                     )
                 })
-                break
-
-            if 'status' in data:
-                self.status_callback(data)
-            elif 'zipfile' in data:
-                self.artifacts_callback(data)
-            elif 'eof' in data:
-                break
-            elif data.get('event') == 'keepalive':
-                # just ignore keepalives
-                continue
-            else:
-                self.event_callback(data)
-
-        if self.finished_callback is not None:
-            self.finished_callback(self)
-
-        return self.status, self.rc
+                return None, True
+            try:
+                self._input = DecryptingReader(self._input, cipher_from_handshake(private_key, handshake))
+            except StreamCryptoError as exc:
+                self.status_callback({
+                    'status': 'error',
+                    'job_explanation': f'Failed to establish stream decryption: {exc}'
+                })
+                return None, True
+            return None, False
