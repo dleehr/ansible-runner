@@ -10,12 +10,17 @@ This module adds an opt-in encryption layer for that channel:
 
 - The transmit side generates an ephemeral X25519 keypair. The public key is
   staged in the private data dir (so it rides the zip to the worker). The
-  private key is written to the controller-side private data dir only *after*
-  the zip has been streamed, so it never leaves the controller.
+  private key stays in the caller's memory when the caller supplies one (the
+  AWX wiring, where transmit and process run in one process); when the
+  transmit side generates it (the standalone CLI), it is persisted to the
+  controller-side private data dir only *after* the zip has been streamed.
 - The worker, finding a staged public key, generates its own ephemeral keypair,
   derives a session key (X25519 + HKDF-SHA256), emits a ``stream_encryption``
   handshake line as its first output, and seals every subsequent byte of worker
-  output into armored AEAD chunk lines (``{"enc": "<b64 nonce||ct||tag>"}``).
+  output into armored AEAD chunk lines (``{"enc": "<b64 ct||tag>"}``). The
+  nonce is a per-stream counter and each chunk is bound to its position via
+  the AEAD associated data, so reordering, dropping, duplicating or splicing
+  sealed chunks fails authentication loudly.
 - The processor recognizes the handshake, derives the same session key from the
   staged private key, and transparently decrypts, reconstructing the original
   byte stream -- existing status/event/artifact handling is untouched, and
@@ -26,7 +31,9 @@ and emits no handshake (the processor falls back to plaintext); an old processor
 silently drops handshake and ``unavailable`` marker lines (they carry no counter
 or uuid, so ``Processor.event_callback`` discards them). The staged key file
 doubles as feature negotiation in both directions: transmit only stages it when
-it is prepared to decrypt the response.
+it is prepared to decrypt the response. A worker that DOES emit a handshake of
+a different protocol version fails loudly on both sides (mismatched versions
+cannot decrypt each other's chunks) rather than corrupting the stream.
 
 Chunk plaintext size is bounded so armored lines stay well under the 16 KiB
 bound where CRI log runtimes begin splitting long lines, keeping the encrypted
@@ -42,7 +49,11 @@ from ansible_runner.output import debug
 
 HELLO_KEY = 'stream_encryption'
 ALG = 'x25519-chacha20poly1305'
-PROTOCOL_VERSION = 1
+# v2: chunk wire format changed -- the per-chunk random nonce was replaced by
+# a per-stream counter nonce plus position-bound AEAD associated data, so
+# chunk reordering/replay is detected. Mismatched versions fail loudly on the
+# handshake instead of corrupting each other's streams.
+PROTOCOL_VERSION = 2
 
 STREAM_INFO = b'ansible-runner/stream-encryption/v1'
 
@@ -138,11 +149,20 @@ def _public_from_private(private_key: bytes) -> bytes:
 
 
 class ChunkCipher:
-    """ChaCha20Poly1305 sealing of arbitrary plaintext chunks.
+    """ChaCha20Poly1305 sealing of arbitrary plaintext chunks with strict
+    per-stream sequencing.
 
-    Each chunk carries its own random nonce (``nonce || ciphertext || tag``),
-    so chunk boundaries do not need to align with message boundaries and any
-    split of the plaintext stream round-trips byte-exactly.
+    The nonce is a monotonically increasing counter (never repeated under a
+    key, removing any collision risk) and each chunk is bound to its position
+    via the AEAD associated data, so a chunk that is reordered, dropped,
+    duplicated or spliced from another position fails authentication loudly
+    instead of decrypting to valid plaintext. Chunk boundaries still do not
+    need to align with message boundaries -- any split of the plaintext
+    stream round-trips byte-exactly -- but the ORDER of chunks is enforced.
+
+    The counter lives in this object: use one instance per stream (the fresh
+    session keys make the counters independent anyway). A failed open does
+    not advance the counter; there is no resynchronization by design.
     """
 
     def __init__(self, key: bytes):
@@ -150,23 +170,36 @@ class ChunkCipher:
         if len(key) != 32:
             raise StreamCryptoError('session key must be 32 bytes')
         self._aead = ChaCha20Poly1305(key)
+        self._counter = 0
+
+    def _nonce(self) -> bytes:
+        return self._counter.to_bytes(NONCE_SIZE, 'big')
+
+    def _sequence_aad(self) -> bytes:
+        # Free: associated data is authenticated but not transmitted. Binds
+        # the chunk's position to its ciphertext (belt to the nonce's
+        # suspenders) and domain-separates the AEAD from any other use of
+        # the session key.
+        return STREAM_INFO + self._counter.to_bytes(8, 'big')
 
     def seal_chunk(self, plaintext: bytes) -> bytes:
-        nonce = os.urandom(NONCE_SIZE)
-        return nonce + self._aead.encrypt(nonce, plaintext, None)
+        blob = self._aead.encrypt(self._nonce(), plaintext, self._sequence_aad())
+        self._counter += 1
+        return blob
 
     def open_chunk(self, blob: bytes) -> bytes:
         tag_size = 16
-        if len(blob) < NONCE_SIZE + tag_size:
+        if len(blob) < tag_size:
             raise StreamCryptoError('sealed chunk is too short')
-        nonce, ciphertext = blob[:NONCE_SIZE], blob[NONCE_SIZE:]
         try:
-            return self._aead.decrypt(nonce, ciphertext, None)
+            plaintext = self._aead.decrypt(self._nonce(), blob, self._sequence_aad())
         except Exception as exc:
             # Never include chunk content in errors; it may hold secrets.
             raise StreamCryptoError(
-                'sealed chunk failed authentication (tampering or wrong key)'
+                'sealed chunk failed authentication (tampering, stream desynchronization, or wrong key)'
             ) from exc
+        self._counter += 1
+        return plaintext
 
 
 def write_key_file(path: str, key_bytes: bytes) -> None:
@@ -279,7 +312,9 @@ class EncryptingWriter:
     AEAD chunk lines. Chunk boundaries are incidental -- the decrypting reader
     reconstructs the original byte stream exactly, so the framing the existing
     protocol already relies on (newline-delimited JSON plus raw base64 zip
-    runs) passes through unchanged beneath the encryption.
+    runs) passes through unchanged beneath the encryption. Chunk ORDER is
+    enforced: the cipher's per-stream sequencing makes any reorder, drop or
+    duplication of sealed chunks fail loudly on the reading side.
 
     Presents a sufficient file-like surface for utils.streaming.Base64IO and
     stream_dir (which checks ``stream.name`` -- kept distinctly away from

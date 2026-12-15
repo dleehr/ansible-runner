@@ -130,6 +130,70 @@ def test_tampered_chunk_fails_closed(pair):
         reader.readline()
 
 
+def test_chunk_reorder_replay_and_splice_fail_closed(pair):
+    """The whole point of the counter nonce + position-bound AAD: chunks are
+    bound to their position in the stream, so reordering, replaying or
+    splicing them fails authentication instead of decrypting."""
+    worker_cipher, processor_cipher = pair
+    sealed = [worker_cipher.seal_chunk(f'chunk-{i}'.encode()) for i in range(4)]
+
+    # in order: all good
+    assert processor_cipher.open_chunk(sealed[0]) == b'chunk-0'
+    assert processor_cipher.open_chunk(sealed[1]) == b'chunk-1'
+
+    # replay: sealed[1] again at position 2
+    with pytest.raises(StreamCryptoError):
+        processor_cipher.open_chunk(sealed[1])
+
+    # a failed open does not advance the counter: the correct next chunk
+    # still decrypts
+    assert processor_cipher.open_chunk(sealed[2]) == b'chunk-2'
+
+    # splice from the past (position 0 at position 3)
+    with pytest.raises(StreamCryptoError):
+        processor_cipher.open_chunk(sealed[0])
+
+    # and the real position-3 chunk still works
+    assert processor_cipher.open_chunk(sealed[3]) == b'chunk-3'
+
+
+def test_chunk_drop_fails_closed(pair):
+    worker_cipher, processor_cipher = pair
+    sealed = [worker_cipher.seal_chunk(f'chunk-{i}'.encode()) for i in range(3)]
+
+    assert processor_cipher.open_chunk(sealed[0]) == b'chunk-0'
+    # sealed[1] dropped on the wire; sealed[2] arrives at position 1
+    with pytest.raises(StreamCryptoError):
+        processor_cipher.open_chunk(sealed[2])
+
+
+def test_reordering_fails_at_reader_level(pair):
+    """End to end through the framing layer: swapping two armored lines in
+    the wire bytes makes the reader fail loudly on the first out-of-order
+    chunk."""
+    worker_cipher, processor_cipher = pair
+    wire = io.BytesIO()
+    writer = EncryptingWriter(wire, worker_cipher)
+    writer.write(b'first line\n')
+    writer.flush()  # force a chunk boundary
+    writer.write(b'second line\n')
+    writer.flush()
+    lines = [line for line in wire.getvalue().splitlines(True) if line.strip()]
+    assert len(lines) == 2
+
+    swapped = io.BytesIO(lines[1] + lines[0])
+    reader = DecryptingReader(swapped, processor_cipher)
+    with pytest.raises(StreamCryptoError):
+        reader.readline()
+
+
+def test_equal_plaintext_chunks_have_distinct_ciphertext(pair):
+    worker_cipher, _ = pair
+    a = worker_cipher.seal_chunk(b'same plaintext')
+    b = worker_cipher.seal_chunk(b'same plaintext')
+    assert a != b, 'counter nonce must make each chunk unique'
+
+
 def test_truncated_stream_short_read(pair):
     reader, _ = _roundtrip([b'{"status": "running"}\n'], pair)
     assert reader.readline() == b'{"status": "running"}\n'
@@ -150,7 +214,11 @@ def test_handshake_rejects_bad_values():
     with pytest.raises(StreamCryptoError):
         sc.cipher_from_handshake(private_key, {**hello, 'alg': 'rot13'})
     with pytest.raises(StreamCryptoError):
-        sc.cipher_from_handshake(private_key, {**hello, 'v': 2})
+        # v1 is the pre-sequencing chunk format -- old and new refuse each
+        # other's handshakes loudly rather than corrupting streams
+        sc.cipher_from_handshake(private_key, {**hello, 'v': 1})
+    with pytest.raises(StreamCryptoError):
+        sc.cipher_from_handshake(private_key, {**hello, 'v': 3})
     with pytest.raises(StreamCryptoError):
         sc.cipher_from_handshake(private_key, {**hello, 'epubkey': '!!!notbase64!!!'})
     with pytest.raises(StreamCryptoError):
