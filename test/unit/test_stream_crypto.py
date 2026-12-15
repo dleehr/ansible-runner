@@ -78,8 +78,7 @@ def json_line(i):
 
 
 def test_zip_run_reconstruction_through_base64io(pair):
-    """The acid test: a newline-less base64 zip run in the middle of the stream
-    must round-trip byte-exactly through the unstream_dir read pattern."""
+    """A newline-less base64 zip run must round-trip byte-exactly via Base64IO."""
     zip_bytes = os.urandom(120_000)  # stand-in for a deflated zip, incompressible
     encoded = base64.b64encode(zip_bytes)
     header = b'{"zipfile": %d}\n' % len(zip_bytes)
@@ -131,9 +130,7 @@ def test_tampered_chunk_fails_closed(pair):
 
 
 def test_chunk_reorder_replay_and_splice_fail_closed(pair):
-    """The whole point of the counter nonce + position-bound AAD: chunks are
-    bound to their position in the stream, so reordering, replaying or
-    splicing them fails authentication instead of decrypting."""
+    """Counter nonce + position-bound AAD: reorder/replay/splice fails auth."""
     worker_cipher, processor_cipher = pair
     sealed = [worker_cipher.seal_chunk(f'chunk-{i}'.encode()) for i in range(4)]
 
@@ -168,9 +165,7 @@ def test_chunk_drop_fails_closed(pair):
 
 
 def test_reordering_fails_at_reader_level(pair):
-    """End to end through the framing layer: swapping two armored lines in
-    the wire bytes makes the reader fail loudly on the first out-of-order
-    chunk."""
+    """Swapping two armored lines makes the reader fail on the first chunk."""
     worker_cipher, processor_cipher = pair
     wire = io.BytesIO()
     writer = EncryptingWriter(wire, worker_cipher)

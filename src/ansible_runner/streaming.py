@@ -55,11 +55,8 @@ class Transmitter:
         self.private_data_dir = os.path.abspath(kwargs.pop('private_data_dir'))
         self.only_transmit_kwargs = kwargs.pop('only_transmit_kwargs', False)
         self.stream_encryption = kwargs.pop('stream_encryption', None)
-        # Caller-supplied private key (the AWX wiring): stage its public half
-        # and keep the private half in the caller's memory -- nothing is
-        # persisted to the private data dir, and the process stage must
-        # receive the key the same way. Popped here so it can never be
-        # serialized into the transmitted kwargs.
+        # Caller-supplied key (AWX wiring) stays in memory only; popped so it
+        # is never serialized into the transmitted kwargs.
         self.stream_encryption_private_key = kwargs.pop('stream_encryption_private_key', None)
         if 'keepalive_seconds' in kwargs:
             kwargs.pop('keepalive_seconds')  # don't confuse older runners with this Worker-only arg
@@ -73,8 +70,7 @@ class Transmitter:
         encryption_private_key = None
         persist_private_key = False
         if self.stream_encryption_private_key is not None:
-            # Caller-owned key: stage its public half, keep the private half
-            # in the caller's memory (nothing is written to disk).
+            # Caller-owned key: stage the public half only, nothing hits disk.
             encryption_private_key = stage_transmit_keys(self.private_data_dir, self.stream_encryption_private_key)
         elif stream_encryption_enabled(self.stream_encryption):
             encryption_private_key = stage_transmit_keys(self.private_data_dir)
@@ -90,10 +86,8 @@ class Transmitter:
             stream_dir(self.private_data_dir, self._output)
 
         if persist_private_key:
-            # Deliberately persisted only after the private data dir has been
-            # streamed, so only the public key ever leaves the controller.
-            # This is the standalone-CLI stage handoff; the processor stage
-            # reads it back from here.
+            # Persisted only after the dir is streamed so only the public key
+            # ever leaves the controller; the process stage reads it back.
             store_transmit_private_key(self.private_data_dir, encryption_private_key)
 
         self._output.write(json.dumps({'eof': True}).encode('utf-8'))
@@ -216,13 +210,9 @@ class Worker:
         return kwargs
 
     def _setup_stream_encryption(self):
-        """Emit the first worker output line: either a stream-encryption
-        handshake (followed by an encrypted result stream) or an explicit
-        'unavailable' marker that older processors silently discard.
+        """Emit the handshake (or 'unavailable' marker) and swap in the cipher.
 
-        Everything here, including swapping in the encrypting writer, happens
-        under the output lock so a keepalive can never interleave between the
-        handshake line and the first sealed chunk.
+        Runs under the output lock so keepalives cannot interleave with it.
         """
         with self._output_lock:
             handshake, cipher = negotiate_worker_stream(self.private_data_dir)
@@ -260,11 +250,8 @@ class Worker:
                 elif 'eof' in data:
                     break
 
-            # Stream encryption PoC: if transmit staged a controller public key in the
-            # private data dir, emit the stream-encryption handshake and seal
-            # everything this worker subsequently writes to its result stream.
-            # Must happen before any status/event output; keepalives racing
-            # ahead of it are tolerated by the processor negotiation.
+            # Emit the handshake and seal all further worker output; keepalives
+            # racing ahead of it are tolerated by the processor.
             self._setup_stream_encryption()
 
             self.kwargs.update(self.job_kwargs)
@@ -320,9 +307,7 @@ class Processor:
             _input = sys.stdin.buffer
         self._input = _input
 
-        # Controller-side ephemeral key handed over from the transmit stage
-        # when both run in one process (the AWX wiring); falls back to the
-        # private data dir file for the standalone CLI.
+        # In-memory key handoff from transmit (AWX); falls back to the pdd file (CLI).
         self.stream_encryption_private_key = kwargs.pop('stream_encryption_private_key', None)
 
         self.quiet = kwargs.get('quiet')
@@ -411,10 +396,8 @@ class Processor:
         if not os.path.exists(job_events_path):
             os.makedirs(job_events_path, 0o700, exist_ok=True)
 
-        # Stream encryption PoC: peek at the head of the worker stream for a
-        # stream-encryption handshake; on success all further reads go through
-        # a decrypting reader that reconstructs the original byte stream, so
-        # the loop below is completely unaware of the encryption.
+        # Peek for a handshake; on success all further reads go through the
+        # decrypting reader and the loop below is unaware of encryption.
         pending_line, fatal = self._negotiate_stream_decryption()
         if not fatal:
             while True:
@@ -487,20 +470,11 @@ class Processor:
         return self.status, self.rc
 
     def _negotiate_stream_decryption(self):
-        """Look for a stream-encryption handshake at the head of the worker
-        stream. Returns a ``(pending_line, fatal)`` tuple:
+        """Peek the stream head for a handshake; returns (pending_line, fatal).
 
-        - handshake seen and key derived: ``self._input`` is replaced with a
-          decrypting reader; ``(None, False)``
-        - handshake reported unavailable, or no handshake at all (plaintext
-          stream from an older worker): ``(pending_line, False)`` -- the peeked
-          line, when the stream was plaintext, still needs normal dispatch
-        - handshake seen but we cannot decrypt: an error status is reported and
-          ``(None, True)`` is returned so the caller stops immediately
-
-        Keepalive lines that raced ahead of the handshake are tolerated and
-        skipped; malformed lines are handed back for the main loop to report
-        with its usual diagnostics.
+        On success self._input becomes a decrypting reader; plaintext or
+        malformed lines return for normal dispatch; an undecryptable handshake
+        reports an error and is fatal. Keepalives are skipped.
         """
         while True:
             try:

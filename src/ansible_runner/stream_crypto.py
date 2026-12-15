@@ -1,43 +1,8 @@
-"""Content encryption for the ansible-runner transmit/worker/process result stream.
+"""Opt-in encryption for the transmit/worker/process result stream.
 
-Stream encryption PoC: the worker's stdout is the job result channel. On
-Kubernetes the worker is the pod entrypoint, so the container runtime captures
-that channel verbatim as container logs and ships it to cluster log
-aggregation -- and the results stream includes the ``starting`` status line
-with the full credential environment, plus the returned artifacts archive.
-
-This module adds an opt-in encryption layer for that channel:
-
-- The transmit side generates an ephemeral X25519 keypair. The public key is
-  staged in the private data dir (so it rides the zip to the worker). The
-  private key stays in the caller's memory when the caller supplies one (the
-  AWX wiring, where transmit and process run in one process); when the
-  transmit side generates it (the standalone CLI), it is persisted to the
-  controller-side private data dir only *after* the zip has been streamed.
-- The worker, finding a staged public key, generates its own ephemeral keypair,
-  derives a session key (X25519 + HKDF-SHA256), emits a ``stream_encryption``
-  handshake line as its first output, and seals every subsequent byte of worker
-  output into armored AEAD chunk lines (``{"enc": "<b64 ct||tag>"}``). The
-  nonce is a per-stream counter and each chunk is bound to its position via
-  the AEAD associated data, so reordering, dropping, duplicating or splicing
-  sealed chunks fails authentication loudly.
-- The processor recognizes the handshake, derives the same session key from the
-  staged private key, and transparently decrypts, reconstructing the original
-  byte stream -- existing status/event/artifact handling is untouched, and
-  nothing about the data plane moves off stdout.
-
-Version skew is safe by construction: an old worker ignores the staged key file
-and emits no handshake (the processor falls back to plaintext); an old processor
-silently drops handshake and ``unavailable`` marker lines (they carry no counter
-or uuid, so ``Processor.event_callback`` discards them). The staged key file
-doubles as feature negotiation in both directions: transmit only stages it when
-it is prepared to decrypt the response. A worker that DOES emit a handshake of
-a different protocol version fails loudly on both sides (mismatched versions
-cannot decrypt each other's chunks) rather than corrupting the stream.
-
-Chunk plaintext size is bounded so armored lines stay well under the 16 KiB
-bound where CRI log runtimes begin splitting long lines, keeping the encrypted
-stream at least as log-facility-friendly as the plaintext zip runs it replaces.
+A staged ephemeral key lets a capable worker seal its stdout into AEAD chunks
+behind a handshake line; the processor decrypts transparently, and peers that
+lack the feature fall back to plaintext.
 """
 
 import base64
@@ -49,10 +14,8 @@ from ansible_runner.output import debug
 
 HELLO_KEY = 'stream_encryption'
 ALG = 'x25519-chacha20poly1305'
-# v2: chunk wire format changed -- the per-chunk random nonce was replaced by
-# a per-stream counter nonce plus position-bound AEAD associated data, so
-# chunk reordering/replay is detected. Mismatched versions fail loudly on the
-# handshake instead of corrupting each other's streams.
+# v2: counter nonces + position-bound AAD replace v1's random per-chunk
+# nonces; mismatched versions fail the handshake loudly.
 PROTOCOL_VERSION = 2
 
 STREAM_INFO = b'ansible-runner/stream-encryption/v1'
@@ -83,8 +46,7 @@ def _b64d(data: str) -> bytes:
 
 
 def stream_encryption_enabled(explicit=None) -> bool:
-    """Stream encryption is opt-in: an explicit argument (the transmit-side kwarg)
-    or the ANSIBLE_RUNNER_STREAM_ENCRYPTION environment variable enables it."""
+    """Opt-in: an explicit kwarg or ANSIBLE_RUNNER_STREAM_ENCRYPTION enables it."""
     if explicit is not None:
         return bool(explicit)
     return os.environ.get(ENV_ENABLE, '').strip().lower() in ('1', 'true', 'yes', 'on')
@@ -120,13 +82,8 @@ def generate_ephemeral_keypair():
 
 def derive_session_key(private_key: bytes, peer_public_key: bytes, own_public_key: bytes,
                        info: bytes = STREAM_INFO) -> bytes:
-    """Derive the 32-byte session key from an X25519 exchange plus HKDF-SHA256.
-
-    The salt is derived from both public keys in canonical (sorted) order so
-    that both sides compute the same value without knowing which role they
-    play. ``info`` domain-separates this key from any other purpose the
-    handshake is later used for (e.g. an identity key).
-    """
+    """Derive the 32-byte session key (X25519 + HKDF-SHA256), salted by both
+    public keys in sorted order so both sides compute the same value."""
     hashes, X25519PrivateKey, X25519PublicKey, _, HKDF = _import_crypto()
 
     shared_secret = X25519PrivateKey.from_private_bytes(private_key).exchange(
@@ -149,20 +106,10 @@ def _public_from_private(private_key: bytes) -> bytes:
 
 
 class ChunkCipher:
-    """ChaCha20Poly1305 sealing of arbitrary plaintext chunks with strict
-    per-stream sequencing.
+    """ChaCha20Poly1305 sealing with counter nonces and position-bound AAD.
 
-    The nonce is a monotonically increasing counter (never repeated under a
-    key, removing any collision risk) and each chunk is bound to its position
-    via the AEAD associated data, so a chunk that is reordered, dropped,
-    duplicated or spliced from another position fails authentication loudly
-    instead of decrypting to valid plaintext. Chunk boundaries still do not
-    need to align with message boundaries -- any split of the plaintext
-    stream round-trips byte-exactly -- but the ORDER of chunks is enforced.
-
-    The counter lives in this object: use one instance per stream (the fresh
-    session keys make the counters independent anyway). A failed open does
-    not advance the counter; there is no resynchronization by design.
+    Reordered, dropped, duplicated or spliced chunks fail authentication.
+    One instance per stream; a failed open does not advance the counter.
     """
 
     def __init__(self, key: bytes):
@@ -176,10 +123,7 @@ class ChunkCipher:
         return self._counter.to_bytes(NONCE_SIZE, 'big')
 
     def _sequence_aad(self) -> bytes:
-        # Free: associated data is authenticated but not transmitted. Binds
-        # the chunk's position to its ciphertext (belt to the nonce's
-        # suspenders) and domain-separates the AEAD from any other use of
-        # the session key.
+        # Binds each chunk to its position and domain-separates the session key.
         return STREAM_INFO + self._counter.to_bytes(8, 'big')
 
     def seal_chunk(self, plaintext: bytes) -> bytes:
@@ -217,22 +161,11 @@ def read_key_file(path: str):
 
 
 def stage_transmit_keys(private_data_dir: str, private_key: bytes | None = None) -> bytes:
-    """Transmit-side setup: stage the ephemeral public key in the private data
-    dir (it is public, and rides the zip to the worker). Return the private
-    half.
+    """Stage the ephemeral public key in the private data dir; return the private half.
 
-    With ``private_key=None`` a fresh keypair is generated and the caller owns
-    persistence: :func:`store_transmit_private_key` after the zip has been
-    streamed. That is the cross-process stage handoff for the standalone
-    ``transmit | worker | process`` CLI, where the private data dir is the only
-    channel between the transmit and process stages.
-
-    With ``private_key`` supplied by the caller (the AWX wiring, where both
-    stages run in one process), the private half stays in the caller's memory
-    and nothing is ever persisted to disk.
-
-    Any stale private key from a previous attempt is removed first so a
-    re-transmit can never zip it up."""
+    A generated key is persisted by the caller after streaming (standalone
+    CLI); a caller-supplied key (AWX wiring) stays in memory only. Stale
+    private keys are removed first so a re-transmit can never zip one up."""
     if private_key is None:
         private_key, public_key = generate_ephemeral_keypair()
     else:
@@ -247,9 +180,7 @@ def stage_transmit_keys(private_data_dir: str, private_key: bytes | None = None)
 
 
 def store_transmit_private_key(private_data_dir: str, private_key: bytes) -> None:
-    """Persist the ephemeral private key on the controller side only, for the
-    processor stage (and job adoption) to use. Never stage this before the zip
-    is streamed: utils.streaming.stream_dir also refuses to pack it."""
+    """Persist the private key for the processor stage, after the zip is streamed."""
     write_key_file(os.path.join(private_data_dir, PRIVKEY_FILENAME), private_key)
 
 
@@ -264,9 +195,7 @@ def load_transmit_private_key(private_data_dir: str):
 
 
 def build_worker_cipher(controller_public_key: bytes):
-    """Worker-side handshake: given the staged controller public key, generate
-    an ephemeral keypair and derive the session key. Returns the handshake
-    line (a plain dict) and the cipher for the response stream."""
+    """Worker side: return the handshake line and the response-stream cipher."""
     if not controller_public_key or len(controller_public_key) != 32:
         raise StreamCryptoError('staged controller key has wrong length')
     private_key, own_public_key = generate_ephemeral_keypair()
@@ -297,9 +226,7 @@ def cipher_from_handshake(private_key: bytes, handshake: dict) -> ChunkCipher:
 
 
 def build_unavailable_marker(reason: str) -> dict:
-    """A worker that cannot (or was not asked to) encrypt emits this marker as
-    its first output line so capable processors can log why; old processors
-    silently discard it (no counter/uuid keys)."""
+    """Marker emitted instead of a handshake; old processors discard it."""
     return {
         'v': PROTOCOL_VERSION,
         'status': MARKER_UNAVAILABLE,
@@ -308,17 +235,10 @@ def build_unavailable_marker(reason: str) -> dict:
 
 
 class EncryptingWriter:
-    """Write-side wrapper that seals the worker result stream into armored
-    AEAD chunk lines. Chunk boundaries are incidental -- the decrypting reader
-    reconstructs the original byte stream exactly, so the framing the existing
-    protocol already relies on (newline-delimited JSON plus raw base64 zip
-    runs) passes through unchanged beneath the encryption. Chunk ORDER is
-    enforced: the cipher's per-stream sequencing makes any reorder, drop or
-    duplication of sealed chunks fail loudly on the reading side.
+    """Seals the worker result stream into armored AEAD chunk lines.
 
-    Presents a sufficient file-like surface for utils.streaming.Base64IO and
-    stream_dir (which checks ``stream.name`` -- kept distinctly away from
-    ``<stdout>`` so zip runs can never bypass the cipher via sys.stdout).
+    Chunk boundaries are incidental and order is enforced; presents the
+    file-like surface Base64IO/stream_dir need (name kept off '<stdout>').
     """
 
     name = 'ansible-runner-encrypted-stream'
@@ -369,10 +289,7 @@ class EncryptingWriter:
 
 
 class DecryptingReader:
-    """Read-side counterpart of EncryptingWriter: decrypts armored chunk lines
-    and serves the original byte stream back through read()/readline(), the
-    exact surface the processor loop, Base64IO and unstream_dir already use.
-    """
+    """Decrypts armored chunk lines, serving the original bytes via read()/readline()."""
 
     name = 'ansible-runner-encrypted-stream'
     closed = False
@@ -441,11 +358,10 @@ class DecryptingReader:
 
 
 def negotiate_worker_stream(private_data_dir: str):
-    """Worker entry point: decide whether this run will encrypt its result
-    stream. Returns (handshake_line_or_marker, cipher_or_None). Any problem
-    on the worker side (unreadable or malformed staged key, missing crypto
-    backend) degrades to an 'unavailable' marker plus a plaintext stream --
-    the worker never fails a job over encryption setup."""
+    """Decide whether to encrypt; returns (handshake_or_marker, cipher_or_None).
+
+    Any worker-side problem degrades to an 'unavailable' marker plus plaintext.
+    """
     try:
         controller_public_key = load_staged_public_key(private_data_dir)
         if controller_public_key is None:

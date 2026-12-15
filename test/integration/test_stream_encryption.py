@@ -1,19 +1,7 @@
-"""End-to-end encryption of the worker result stream.
+"""End-to-end encryption of the transmit | worker | process result stream.
 
-Proves, over the same in-process buffer pattern the existing streaming tests
-use, that:
-
-- transmit stages an ephemeral public key that rides the zip, and keeps the
-  private key on the controller side (never in the transmitted zip)
-- the worker emits a handshake line and seals its ENTIRE result stream --
-  the 'starting' status env dump (the credential leak class that motivates
-  this PoC), events, keepalives, the artifacts zip and the eof marker
-- the processor transparently decrypts, reconstructing byte-exact status/
-  event/artifact data (including the env keys downstream consumers rely on)
-- version-skew fallbacks behave: no staged key -> 'unavailable' marker +
-  plaintext stream; old worker with no handshake -> plaintext processing
-- tampering and missing controller keys fail loudly instead of silently
-  dropping data
+Covers key hygiene, a fully sealed stream, keepalive races, plaintext
+fallbacks on version skew, and loud failures on tampering or missing keys.
 """
 
 import base64
@@ -99,10 +87,8 @@ class TestEncryptedStreaming:
         return processor.run()
 
     def test_controller_key_in_memory_never_touches_disk(self, tmp_path, project_fixtures):
-        """The AWX wiring hands the controller's ephemeral private key from the
-        transmit stage to the process stage in memory: the private data dir
-        must never contain .stream_privkey, and the process stage (given a
-        fresh directory) must decrypt from the kwarg alone."""
+        """In-memory key handoff: .stream_privkey never exists; a fresh pdd
+        plus the kwarg alone is enough to decrypt."""
         transmit_dir = project_fixtures / 'debug'
         worker_dir = tmp_path / 'for_worker'
         worker_dir.mkdir()
@@ -235,9 +221,8 @@ class TestEncryptedStreaming:
         assert 'Sleep for a specified interval' in combined
 
     def test_no_staged_key_yields_marker_and_plaintext(self, tmp_path, project_fixtures, job_kwargs):
-        """An unencrypted transmit (old controller / feature off) plus a new
-        worker: explicit 'unavailable' marker, plaintext stream, everything still
-        processes."""
+        """Unencrypted transmit plus a new worker: 'unavailable' marker and a
+        plaintext stream that still processes."""
         transmit_dir = project_fixtures / 'debug'
         worker_dir = tmp_path / 'for_worker'
         worker_dir.mkdir()

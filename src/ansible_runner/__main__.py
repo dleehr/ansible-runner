@@ -915,8 +915,7 @@ def main(sys_args=None):
                     "keepalive_seconds": vargs.get("keepalive_seconds"),
                 }
                 if vargs.get('stream_encryption'):
-                    # transmit-only argument: the Transmitter pops it from the
-                    # serialized kwargs, other stages must never see it
+                    # transmit-only; the Transmitter pops it from serialized kwargs
                     run_options['stream_encryption'] = True
                 try:
                     res = run(**run_options)
