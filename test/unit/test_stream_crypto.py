@@ -209,11 +209,8 @@ def test_handshake_rejects_bad_values():
     with pytest.raises(StreamCryptoError):
         sc.cipher_from_handshake(private_key, {**hello, 'alg': 'rot13'})
     with pytest.raises(StreamCryptoError):
-        # v1 is the pre-sequencing chunk format -- old and new refuse each
-        # other's handshakes loudly rather than corrupting streams
-        sc.cipher_from_handshake(private_key, {**hello, 'v': 1})
-    with pytest.raises(StreamCryptoError):
-        sc.cipher_from_handshake(private_key, {**hello, 'v': 3})
+        # unknown protocol versions are refused loudly
+        sc.cipher_from_handshake(private_key, {**hello, 'v': 2})
     with pytest.raises(StreamCryptoError):
         sc.cipher_from_handshake(private_key, {**hello, 'epubkey': '!!!notbase64!!!'})
     with pytest.raises(StreamCryptoError):

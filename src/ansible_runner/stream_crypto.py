@@ -14,9 +14,7 @@ from ansible_runner.output import debug
 
 HELLO_KEY = 'stream_encryption'
 ALG = 'x25519-chacha20poly1305'
-# v2: counter nonces + position-bound AAD replace v1's random per-chunk
-# nonces; mismatched versions fail the handshake loudly.
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 1
 
 STREAM_INFO = b'ansible-runner/stream-encryption/v1'
 
